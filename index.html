@@ -33,21 +33,32 @@
 </div>
 
 <div class="section-box" id="videoControls" style="display:none">
+  <input id="videoPrompt" placeholder="Video prompt (e.g. cat walking, camera slowly zooms, Lagos vibes)...">
   <input id="captionText" placeholder="Optional video caption (e.g. Lagos Vibes 2026)..." maxlength="50">
   <div class="controls-row">
     <select id="animStyle">
       <option value="zoom">Effect: Zoom In</option>
       <option value="pan">Effect: Ken Burns Pan</option>
       <option value="pulse">Effect: Cinematic Pulse</option>
+      <option value="slide">Effect: Slide Left</option>
+      <option value="shake">Effect: Shake / Energy</option>
+      <option value="rotate">Effect: Slow Rotate</option>
+      <option value="slow">Effect: Slow Cinematic</option>
     </select>
     <select id="captionPos">
       <option value="bottom">Caption: Bottom</option>
       <option value="center">Caption: Center</option>
       <option value="top">Caption: Top</option>
     </select>
-    <button id="vidBtn" onclick="makeVideo()">🎬 Make Video</button>
+    <select id="videoLength">
+      <option value="5">Length: 5s</option>
+      <option value="10">Length: 10s</option>
+      <option value="15">Length: 15s</option>
+    </select>
+    <button id="vidBtn" onclick="makeVideo()">🎬 Make AI Video</button>
     <button onclick="downloadVideo()" id="dlVidBtn" class="success" style="display:none">⬇️ Save Video</button>
   </div>
+  <p style="font-size:12px;color:#888;margin:6px 0 0">AI Video = your image animated with motion + caption. Free & unlimited.</p>
 </div>
 
 <div class="progress-wrap" id="progressWrap">
@@ -57,7 +68,7 @@
 
 <img id="result" style="display:none">
 <canvas id="canvas" width="384" height="384" style="display:none"></canvas>
-<video id="preview" controls style="display:none"></video>
+<video id="preview" controls playsinline style="display:none"></video>
 
 <script>
 let generatedBlob = null;
@@ -71,30 +82,25 @@ window.generateImage = async function() {
   const bar = document.getElementById("progressBar");
   if (!prompt) return;
   btn.disabled = true;
-
   try {
     wrap.style.display = "block";
     bar.style.width = "20%";
     status.textContent = "✨ Generating image on free cloud AI (5-15 seconds)...";
-
-    // Free, no key needed — Pollinations Flux
     const seed = Math.floor(Math.random() * 999999);
     const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1024&height=1024&seed=${seed}&model=flux&nologo=true&safe=false`;
-
     const res = await fetch(url);
     if (!res.ok) throw new Error("Server busy, try again");
     bar.style.width = "70%";
-
     generatedBlob = await res.blob();
-
     const img = document.getElementById("result");
     img.src = URL.createObjectURL(generatedBlob);
     img.style.display = "block";
-
     document.getElementById("dlImgBtn").style.display = "inline-block";
     document.getElementById("videoControls").style.display = "block";
+    // auto-fill video prompt from image prompt
+    document.getElementById("videoPrompt").value = prompt + ", slow camera movement, cinematic motion";
     bar.style.width = "100%";
-    status.textContent = "✅ Image ready! Save the PNG or customize your video below.";
+    status.textContent = "✅ Image ready! Now make your AI Video below.";
     setTimeout(() => { wrap.style.display = "none"; bar.style.width = "0%"; }, 800);
   } catch (e) {
     console.error(e);
@@ -153,8 +159,10 @@ window.makeVideo = async function() {
   const effect = document.getElementById("animStyle").value;
   const caption = document.getElementById("captionText").value.trim();
   const captionPos = document.getElementById("captionPos").value;
+  const seconds = parseInt(document.getElementById("videoLength").value) || 5;
+  const vPrompt = document.getElementById("videoPrompt").value.trim();
   vidBtn.disabled = true;
-  status.textContent = "🎬 Rendering 5-second video...";
+  status.textContent = `🎬 Rendering ${seconds}s AI Video... ${vPrompt ? "Prompt: " + vPrompt.slice(0,40) : ""}`;
   const img = new Image();
   img.src = URL.createObjectURL(generatedBlob);
   await new Promise(r => img.onload = r);
@@ -167,7 +175,7 @@ window.makeVideo = async function() {
   const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
     ? "video/webm;codecs=vp9"
     : "video/webm";
-  const recorder = new MediaRecorder(stream, { mimeType });
+  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5000000 });
   const chunks = [];
   recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
   recorder.onstop = () => {
@@ -176,34 +184,62 @@ window.makeVideo = async function() {
     v.src = URL.createObjectURL(videoBlob);
     v.style.display = "block";
     document.getElementById("dlVidBtn").style.display = "inline-block";
-    status.textContent = "✅ Video ready! Play or download it below.";
+    status.textContent = "✅ AI Video ready! Play or download it below.";
     vidBtn.disabled = false;
   };
   recorder.start();
   let frame = 0;
-  const totalFrames = 150;
+  const totalFrames = seconds * 30;
   function draw() {
     if (frame > totalFrames) { recorder.stop(); return; }
     const t = frame / totalFrames;
-    let zoom = 1;
-    let offsetX = 0;
-    let offsetY = 0;
+    let zoom = 1, offsetX = 0, offsetY = 0, rot = 0;
     if (effect === "zoom") { zoom = 1 + t * 0.25; }
     else if (effect === "pan") {
       zoom = 1.25;
       const maxShift = canvas.width - (canvas.width / zoom);
       offsetX = maxShift * t;
       offsetY = (maxShift * 0.5) * Math.sin(t * Math.PI);
-    } else if (effect === "pulse") { zoom = 1 + 0.15 * Math.sin(t * Math.PI); }
+    }
+    else if (effect === "pulse") { zoom = 1 + 0.15 * Math.sin(t * Math.PI * 2); }
+    else if (effect === "slide") {
+      zoom = 1.3;
+      const maxShift = canvas.width - (canvas.width / zoom);
+      offsetX = maxShift * (1 - t);
+    }
+    else if (effect === "shake") {
+      zoom = 1.15;
+      offsetX = Math.sin(t * 30) * 6;
+      offsetY = Math.cos(t * 25) * 6;
+    }
+    else if (effect === "rotate") {
+      zoom = 1.2;
+      rot = Math.sin(t * Math.PI) * 0.05;
+    }
+    else if (effect === "slow") { zoom = 1 + t * 0.12; }
     const w = canvas.width / zoom;
     const h = canvas.height / zoom;
-    const x = effect === "pan" ? offsetX : (canvas.width - w) / 2;
-    const y = effect === "pan" ? offsetY : (canvas.height - h) / 2;
+    let x = (canvas.width - w) / 2 + offsetX;
+    let y = (canvas.height - h) / 2 + offsetY;
+    if (effect === "pan" || effect === "slide") { x = offsetX; y = offsetY; }
+    ctx.save();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (rot !== 0) {
+      ctx.translate(canvas.width/2, canvas.height/2);
+      ctx.rotate(rot);
+      ctx.translate(-canvas.width/2, -canvas.height/2);
+    }
     ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+    ctx.restore();
     drawCaption(ctx, caption, captionPos, canvas.width, canvas.height, t);
+    // fade in + fade out
     if (frame < 15) {
       ctx.fillStyle = `rgba(0, 0, 0, ${1 - frame / 15})`;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    if (frame > totalFrames - 15) {
+      const f = (frame - (totalFrames - 15)) / 15;
+      ctx.fillStyle = `rgba(0, 0, 0, ${f})`;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
     }
     frame++;
