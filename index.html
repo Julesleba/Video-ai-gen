@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Browser AI Studio</title>
+<style>
+  body{font-family:sans-serif;background:#111;color:#fff;padding:20px;max-width:600px;margin:auto;text-align:center}
+  input,select{width:90%;padding:12px;border-radius:10px;border:0;margin:6px 0;background:#222;color:#fff;font-size:15px}
+  button{padding:12px 16px;border:0;border-radius:10px;background:#7c3aed;color:#fff;font-weight:bold;cursor:pointer;margin:4px}
+  button.secondary{background:#2563eb}
+  button.success{background:#059669}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  img,canvas,video{width:100%;border-radius:12px;margin-top:15px;background:#222}
+  #status{margin-top:12px;color:#a78bfa;line-height:1.4;font-size:14px}
+  .progress-wrap{width:90%;margin:12px auto;background:#222;border-radius:8px;overflow:hidden;height:14px;display:none}
+  .progress-bar{height:100%;width:0%;background:linear-gradient(90deg,#7c3aed,#ec4899);transition:width .15s}
+  .controls-row{display:flex;justify-content:center;align-items:center;gap:6px;flex-wrap:wrap;margin-top:8px}
+  .controls-row select{width:auto;padding:11px 12px;margin:0}
+  .section-box{background:#18181b;padding:12px;border-radius:12px;margin-top:12px;border:1px solid #27272a}
+</style>
+</head>
+<body>
+
+<h2>🎨 Browser AI Studio</h2>
+<p>No server. No API key. Runs locally on your GPU.</p>
+
+<input id="prompt" value="a cat in Lagos wearing sunglasses, cinematic" placeholder="Describe your image...">
+
+<div class="controls-row">
+  <button id="genBtn" onclick="generateImage()">✨ Generate Image</button>
+  <button onclick="downloadImage()" id="dlImgBtn" class="secondary" style="display:none">⬇️ Save PNG</button>
+</div>
+
+<div class="section-box" id="videoControls" style="display:none">
+  <input id="captionText" placeholder="Optional video caption (e.g. Lagos Vibes 2026)..." maxlength="50">
+  <div class="controls-row">
+    <select id="animStyle">
+      <option value="zoom">Effect: Zoom In</option>
+      <option value="pan">Effect: Ken Burns Pan</option>
+      <option value="pulse">Effect: Cinematic Pulse</option>
+    </select>
+    <select id="captionPos">
+      <option value="bottom">Caption: Bottom</option>
+      <option value="center">Caption: Center</option>
+      <option value="top">Caption: Top</option>
+    </select>
+    <button id="vidBtn" onclick="makeVideo()">🎬 Make Video</button>
+    <button onclick="downloadVideo()" id="dlVidBtn" class="success" style="display:none">⬇️ Save Video</button>
+  </div>
+</div>
+
+<div class="progress-wrap" id="progressWrap">
+  <div class="progress-bar" id="progressBar"></div>
+</div>
+<p id="status">Click Generate. First time downloads the WebGPU model (~1.5GB+).</p>
+
+<img id="result" style="display:none">
+<canvas id="canvas" width="384" height="384" style="display:none"></canvas>
+<video id="preview" controls style="display:none"></video>
+
+<script type="module">
+import { AutoProcessor, MultiModalityCausalLM, env } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.2.0";
+
+env.allowLocalModels = false;
+
+const MODEL_ID = "onnx-community/Janus-Pro-1B-ONNX";
+let processor = null;
+let model = null;
+let generatedBlob = null;
+let videoBlob = null;
+
+const fileProgress = new Map();
+
+function handleProgress(info) {
+  const wrap = document.getElementById("progressWrap");
+  const bar = document.getElementById("progressBar");
+  const status = document.getElementById("status");
+
+  if (info.status === "initiate") {
+    wrap.style.display = "block";
+    fileProgress.set(info.file, { loaded: 0, total: 0 });
+  } else if (info.status === "progress") {
+    fileProgress.set(info.file, { loaded: info.loaded, total: info.total });
+    let totalLoaded = 0;
+    let totalBytes = 0;
+    for (const { loaded, total } of fileProgress.values()) {
+      totalLoaded += loaded;
+      totalBytes += total;
+    }
+    if (totalBytes > 0) {
+      const pct = Math.min(100, Math.round((totalLoaded / totalBytes) * 100));
+      const mbLoaded = (totalLoaded / 1048576).toFixed(1);
+      const mbTotal = (totalBytes / 1048576).toFixed(1);
+      bar.style.width = pct + "%";
+      status.textContent = `⏳ Downloading model: ${pct}% (${mbLoaded} MB / ${mbTotal} MB)`;
+    }
+  } else if (info.status === "done") {
+    const entry = fileProgress.get(info.file);
+    if (entry && entry.total) entry.loaded = entry.total;
+  } else if (info.status === "ready") {
+    wrap.style.display = "none";
+  }
+}
+
+window.generateImage = async function() {
+  const prompt = document.getElementById("prompt").value.trim();
+  const status = document.getElementById("status");
+  const btn = document.getElementById("genBtn");
+  if (!prompt) return;
+  btn.disabled = true;
+
+  try {
+    if (!navigator.gpu) {
+      status.textContent = "❌ Your browser has no WebGPU. Use Chrome/Edge on desktop with hardware acceleration enabled.";
+      btn.disabled = false;
+      return;
+    }
+
+    if (!processor || !model) {
+      status.textContent = "⏳ Initializing Janus-Pro WebGPU model...";
+      processor = await AutoProcessor.from_pretrained(MODEL_ID, { progress_callback: handleProgress });
+      model = await MultiModalityCausalLM.from_pretrained(MODEL_ID, {
+        device: "webgpu",
+        dtype: "q4",
+        progress_callback: handleProgress
+      });
+      document.getElementById("progressWrap").style.display = "none";
+    }
+
+    status.textContent = "✨ Generating image on GPU (15-45 seconds)...";
+
+    const conversation = [
+      { role: "<|User|>", content: prompt },
+      { role: "<|Assistant|>", content: "" }
+    ];
+
+    const inputs = await processor(conversation, { chat_template: "text_to_image" });
+    const num_image_tokens = processor.num_image_tokens;
+
+    const outputs = await model.generate_images({
+      ...inputs,
+      min_new_tokens: num_image_tokens,
+      max_new_tokens: num_image_tokens,
+      do_sample: true
+    });
+
+    generatedBlob = await outputs[0].toBlob("image/png");
+
+    const img = document.getElementById("result");
+    img.src = URL.createObjectURL(generatedBlob);
+    img.style.display = "block";
+
+    document.getElementById("dlImgBtn").style.display = "inline-block";
+    document.getElementById("videoControls").style.display = "block";
+    status.textContent = "✅ Image ready! Save the PNG or customize your video below.";
+  } catch (e) {
+    console.error(e);
+    document.getElementById("progressWrap").style.display = "none";
+    status.textContent = "❌ Error: " + e.message;
+  }
+  btn.disabled = false;
+};
+
+window.downloadImage = function() {
+  if (!generatedBlob) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(generatedBlob);
+  a.download = "ai-studio-image.png";
+  a.click();
+};
+
+function drawCaption(ctx, text, position, width, height, progress) {
+  if (!text) return;
+  ctx.save();
+  const alpha = Math.min(1, progress * 5);
+  ctx.globalAlpha = alpha;
+
+  const fontSize = Math.max(18, Math.round(width * 0.065));
+  ctx.font = `bold ${fontSize}px sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  let yPos = height * 0.86;
+  if (position === "top") yPos = height * 0.14;
+  else if (position === "center") yPos = height * 0.5;
+
+  const metrics = ctx.measureText(text);
+  const padX = 16;
+  const padY = 10;
+  const boxW = Math.min(width - 24, metrics.width + padX * 2);
+  const boxH = fontSize + padY * 2;
+
+  ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+  const bx = (width - boxW) / 2;
+  const by = yPos - boxH / 2;
+  if (ctx.roundRect) {
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 10);
+    ctx.fill();
+  } else {
+    ctx.fillRect(bx, by, boxW, boxH);
+  }
+
+  ctx.fillStyle = "#ffffff";
+  ctx.shadowColor = "rgba(0,0,0,0.8)";
+  ctx.shadowBlur = 4;
+  ctx.fillText(text, width / 2, yPos, width - 36);
+  ctx.restore();
+}
+
+window.makeVideo = async function() {
+  if (!generatedBlob) return;
+  const status = document.getElementById("status");
+  const vidBtn = document.getElementById("vidBtn");
+  const effect = document.getElementById("animStyle").value;
+  const caption = document.getElementById("captionText").value.trim();
+  const captionPos = document.getElementById("captionPos").value;
+
+  vidBtn.disabled = true;
+  status.textContent = "🎬 Rendering 5-second video...";
+
+  const img = new Image();
+  img.src = URL.createObjectURL(generatedBlob);
+  await new Promise(r => img.onload = r);
+
+  const canvas = document.getElementById("canvas");
+  canvas.width = img.width;
+  canvas.height = img.height;
+  canvas.style.display = "block";
+  const ctx = canvas.getContext("2d");
+
+  const stream = canvas.captureStream(30);
+  const mimeType = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+    ? "video/webm;codecs=vp9"
+    : "video/webm";
+
+  const recorder = new MediaRecorder(stream, { mimeType });
+  const chunks = [];
+  recorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+  recorder.onstop = () => {
+    videoBlob = new Blob(chunks, { type: mimeType });
+    const v = document.getElementById("preview");
+    v.src = URL.createObjectURL(videoBlob);
+    v.style.display = "block";
+    document.getElementById("dlVidBtn").style.display = "inline-block";
+    status.textContent = "✅ Video ready! Play or download it below.";
+    vidBtn.disabled = false;
+  };
+
+  recorder.start();
+  let frame = 0;
+  const totalFrames = 150;
+
+  function draw() {
+    if (frame > totalFrames) {
+      recorder.stop();
+      return;
+    }
+
+    const t = frame / totalFrames;
+    let zoom = 1;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    if (effect === "zoom") {
+      zoom = 1 + t * 0.25;
+    } else if (effect === "pan") {
+      zoom = 1.25;
+      const maxShift = canvas.width - (canvas.width / zoom);
+      offsetX = maxShift * t;
+      offsetY = (maxShift * 0.5) * Math.sin(t * Math.PI);
+    } else if (effect === "pulse") {
+      zoom = 1 + 0.15 * Math.sin(t * Math.PI);
+    }
+
+    const w = canvas.width / zoom;
+    const h = canvas.height / zoom;
+    const x = effect === "pan" ? offsetX : (canvas.width - w) / 2;
+    const y = effect === "pan" ? offsetY : (canvas.height - h) / 2;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, x, y, w, h, 0, 0, canvas.width, canvas.height);
+    drawCaption(ctx, caption, captionPos, canvas.width, canvas.height, t);
+
+    if (frame < 15) {
+      ctx.fillStyle = `rgba(0, 0, 0, ${1 - frame / 15})`;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    frame++;
+    requestAnimationFrame(draw);
+  }
+  draw();
+};
+
+window.downloadVideo = function() {
+  if (!videoBlob) return;
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(videoBlob);
+  a.download = "ai-studio-video.webm";
+  a.click();
+};
+</script>
+</body>
+</html>
